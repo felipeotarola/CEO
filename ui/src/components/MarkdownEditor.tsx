@@ -10,8 +10,15 @@ import {
   type DragEvent,
 } from "react";
 import {
+  BlockTypeSelect,
+  BoldItalicUnderlineToggles,
   CodeMirrorEditor,
+  CreateLink,
+  InsertImage,
+  InsertTable,
+  ListsToggle,
   MDXEditor,
+  UndoRedo,
   codeBlockPlugin,
   codeMirrorPlugin,
   type CodeBlockEditorDescriptor,
@@ -23,6 +30,7 @@ import {
   listsPlugin,
   markdownShortcutPlugin,
   quotePlugin,
+  toolbarPlugin,
   tablePlugin,
   thematicBreakPlugin,
   type RealmPlugin,
@@ -55,6 +63,8 @@ interface MarkdownEditorProps {
   mentions?: MentionOption[];
   /** Called on Cmd/Ctrl+Enter */
   onSubmit?: () => void;
+  /** Show rich text toolbar controls above the editor. */
+  showToolbar?: boolean;
 }
 
 export interface MarkdownEditorRef {
@@ -200,6 +210,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   bordered = true,
   mentions,
   onSubmit,
+  showToolbar = false,
 }: MarkdownEditorProps, forwardedRef) {
   const containerRef = useRef<HTMLDivElement>(null);
   const ref = useRef<MDXEditorMethods>(null);
@@ -260,6 +271,23 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         }
       : undefined;
     const all: RealmPlugin[] = [
+      ...(showToolbar
+        ? [
+            toolbarPlugin({
+              toolbarContents: () => (
+                <>
+                  <UndoRedo />
+                  <BoldItalicUnderlineToggles />
+                  <BlockTypeSelect />
+                  <ListsToggle />
+                  <CreateLink />
+                  <InsertTable />
+                  <InsertImage />
+                </>
+              ),
+            }),
+          ]
+        : []),
       headingsPlugin(),
       listsPlugin(),
       quotePlugin(),
@@ -278,7 +306,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       all.push(imagePlugin({ imageUploadHandler: imageHandler }));
     }
     return all;
-  }, [hasImageUpload]);
+  }, [hasImageUpload, showToolbar]);
 
   useEffect(() => {
     if (value !== latestValueRef.current) {
