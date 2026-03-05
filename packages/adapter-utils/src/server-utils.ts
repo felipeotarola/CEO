@@ -19,6 +19,7 @@ export const runningProcesses = new Map<string, RunningProcess>();
 export const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 export const MAX_EXCERPT_BYTES = 32 * 1024;
 const SENSITIVE_ENV_KEY = /(key|token|secret|password|passwd|authorization|cookie)/i;
+const WINDOWS_BATCH_EXTENSIONS = new Set([".cmd", ".bat"]);
 
 export function parseObject(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -123,6 +124,97 @@ export function ensurePathInEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...env, PATH: defaultPathForPlatform() };
 }
 
+function commandHasPathSeparator(command: string): boolean {
+  return command.includes("/") || command.includes("\\");
+}
+
+function splitPathEntries(env: NodeJS.ProcessEnv): string[] {
+  const pathValue = env.PATH ?? env.Path ?? "";
+  const delimiter = process.platform === "win32" ? ";" : ":";
+  return pathValue.split(delimiter).filter(Boolean);
+}
+
+function windowsPathExts(env: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== "win32") return [""];
+  const pathext = env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM";
+  return pathext
+    .split(";")
+    .map((ext) => ext.trim())
+    .filter(Boolean);
+}
+
+function isWindowsBatchFile(filePath: string): boolean {
+  return WINDOWS_BATCH_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
+function sanitizeEnvForSpawn(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== "string") continue;
+    if (key.includes("\u0000") || value.includes("\u0000")) continue;
+    if (process.platform === "win32" && key.startsWith("=")) continue;
+    safeEnv[key] = value;
+  }
+  return safeEnv;
+}
+
+async function resolveCommandPath(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  if (commandHasPathSeparator(command)) {
+    const absolute = path.isAbsolute(command) ? command : path.resolve(cwd, command);
+    try {
+      await fs.access(absolute, fsConstants.X_OK);
+      return absolute;
+    } catch {
+      return null;
+    }
+  }
+
+  const dirs = splitPathEntries(env);
+  const windowsExt = windowsPathExts(env);
+  const commandExt = process.platform === "win32" ? path.extname(command) : "";
+
+  for (const dir of dirs) {
+    const baseCandidate = path.join(dir, command);
+    try {
+      await fs.access(baseCandidate, fsConstants.X_OK);
+      return baseCandidate;
+    } catch {
+      // continue scanning PATH
+    }
+
+    if (commandExt.length > 0) continue;
+
+    for (const ext of windowsExt) {
+      const candidate = path.join(dir, process.platform === "win32" ? `${command}${ext}` : command);
+      try {
+        await fs.access(candidate, fsConstants.X_OK);
+        return candidate;
+      } catch {
+        // continue scanning PATH
+      }
+    }
+  }
+
+  return null;
+}
+
+async function hasNodeShebang(filePath: string): Promise<boolean> {
+  try {
+    const fileContents = await fs.readFile(filePath, "utf8");
+    const firstLine = fileContents.split(/\r?\n/, 1)[0] ?? "";
+    const shebang = firstLine.match(/^#!\s*(?:\/usr\/bin\/env\s+)?([^\s]+)/);
+    if (!shebang) return false;
+    const interpreter = path.basename(shebang[1] ?? "").toLowerCase();
+    return interpreter === "node" || interpreter === "node.exe";
+  } catch {
+    return false;
+  }
+}
+
 export async function ensureAbsoluteDirectory(
   cwd: string,
   opts: { createIfMissing?: boolean } = {},
@@ -161,34 +253,12 @@ export async function ensureAbsoluteDirectory(
 }
 
 export async function ensureCommandResolvable(command: string, cwd: string, env: NodeJS.ProcessEnv) {
-  const hasPathSeparator = command.includes("/") || command.includes("\\");
-  if (hasPathSeparator) {
+  const resolved = await resolveCommandPath(command, cwd, env);
+  if (resolved) return;
+
+  if (commandHasPathSeparator(command)) {
     const absolute = path.isAbsolute(command) ? command : path.resolve(cwd, command);
-    try {
-      await fs.access(absolute, fsConstants.X_OK);
-    } catch {
-      throw new Error(`Command is not executable: "${command}" (resolved: "${absolute}")`);
-    }
-    return;
-  }
-
-  const pathValue = env.PATH ?? env.Path ?? "";
-  const delimiter = process.platform === "win32" ? ";" : ":";
-  const dirs = pathValue.split(delimiter).filter(Boolean);
-  const windowsExt = process.platform === "win32"
-    ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
-    : [""];
-
-  for (const dir of dirs) {
-    for (const ext of windowsExt) {
-      const candidate = path.join(dir, process.platform === "win32" ? `${command}${ext}` : command);
-      try {
-        await fs.access(candidate, fsConstants.X_OK);
-        return;
-      } catch {
-        // continue scanning PATH
-      }
-    }
+    throw new Error(`Command is not executable: "${command}" (resolved: "${absolute}")`);
   }
 
   throw new Error(`Command not found in PATH: "${command}"`);
@@ -209,81 +279,137 @@ export async function runChildProcess(
   },
 ): Promise<RunProcessResult> {
   const onLogError = opts.onLogError ?? ((err, id, msg) => console.warn({ err, runId: id }, msg));
+  const mergedEnv = sanitizeEnvForSpawn(ensurePathInEnv({ ...process.env, ...opts.env }));
+  const resolvedCommand = await resolveCommandPath(command, opts.cwd, mergedEnv);
+
+  let initialCommand = command;
+  let initialArgs = args;
+  let initialShell = false;
+
+  if (process.platform === "win32" && resolvedCommand) {
+    if (isWindowsBatchFile(resolvedCommand)) {
+      initialCommand = resolvedCommand;
+      initialShell = true;
+    } else if (await hasNodeShebang(resolvedCommand)) {
+      initialCommand = process.execPath;
+      initialArgs = [resolvedCommand, ...args];
+    }
+  }
 
   return new Promise<RunProcessResult>((resolve, reject) => {
-    const mergedEnv = ensurePathInEnv({ ...process.env, ...opts.env });
-    const child = spawn(command, args, {
-      cwd: opts.cwd,
-      env: mergedEnv,
-      shell: false,
-      stdio: [opts.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
-    });
+    const startProcess = (
+      spawnCommand: string,
+      spawnArgs: string[],
+      useShell: boolean,
+      allowShellRetry: boolean,
+    ) => {
+      let child: ChildProcess;
+      try {
+        child = spawn(spawnCommand, spawnArgs, {
+          cwd: opts.cwd,
+          env: mergedEnv,
+          shell: useShell,
+          stdio: [opts.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        const spawnErr = err as NodeJS.ErrnoException;
+        const canRetryWithShell =
+          allowShellRetry &&
+          process.platform === "win32" &&
+          !useShell &&
+          !commandHasPathSeparator(command) &&
+          (spawnErr.code === "ENOENT" || spawnErr.code === "EINVAL");
+        if (canRetryWithShell) {
+          startProcess(command, args, true, false);
+          return;
+        }
+        const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
+        const msg =
+          spawnErr.code === "ENOENT"
+            ? `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${pathValue}).`
+            : `Failed to start command "${command}" in "${opts.cwd}": ${spawnErr.message}`;
+        reject(new Error(msg));
+        return;
+      }
 
-    if (opts.stdin != null && child.stdin) {
-      child.stdin.write(opts.stdin);
-      child.stdin.end();
-    }
+      if (opts.stdin != null && child.stdin) {
+        child.stdin.write(opts.stdin);
+        child.stdin.end();
+      }
 
-    runningProcesses.set(runId, { child, graceSec: opts.graceSec });
+      runningProcesses.set(runId, { child, graceSec: opts.graceSec });
 
-    let timedOut = false;
-    let stdout = "";
-    let stderr = "";
-    let logChain: Promise<void> = Promise.resolve();
+      let timedOut = false;
+      let stdout = "";
+      let stderr = "";
+      let logChain: Promise<void> = Promise.resolve();
 
-    const timeout =
-      opts.timeoutSec > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            child.kill("SIGTERM");
-            setTimeout(() => {
-              if (!child.killed) {
-                child.kill("SIGKILL");
-              }
-            }, Math.max(1, opts.graceSec) * 1000);
-          }, opts.timeoutSec * 1000)
-        : null;
+      const timeout =
+        opts.timeoutSec > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              child.kill("SIGTERM");
+              setTimeout(() => {
+                if (!child.killed) {
+                  child.kill("SIGKILL");
+                }
+              }, Math.max(1, opts.graceSec) * 1000);
+            }, opts.timeoutSec * 1000)
+          : null;
 
-    child.stdout?.on("data", (chunk) => {
-      const text = String(chunk);
-      stdout = appendWithCap(stdout, text);
-      logChain = logChain
-        .then(() => opts.onLog("stdout", text))
-        .catch((err) => onLogError(err, runId, "failed to append stdout log chunk"));
-    });
+      child.stdout?.on("data", (chunk) => {
+        const text = String(chunk);
+        stdout = appendWithCap(stdout, text);
+        logChain = logChain
+          .then(() => opts.onLog("stdout", text))
+          .catch((err) => onLogError(err, runId, "failed to append stdout log chunk"));
+      });
 
-    child.stderr?.on("data", (chunk) => {
-      const text = String(chunk);
-      stderr = appendWithCap(stderr, text);
-      logChain = logChain
-        .then(() => opts.onLog("stderr", text))
-        .catch((err) => onLogError(err, runId, "failed to append stderr log chunk"));
-    });
+      child.stderr?.on("data", (chunk) => {
+        const text = String(chunk);
+        stderr = appendWithCap(stderr, text);
+        logChain = logChain
+          .then(() => opts.onLog("stderr", text))
+          .catch((err) => onLogError(err, runId, "failed to append stderr log chunk"));
+      });
 
-    child.on("error", (err) => {
-      if (timeout) clearTimeout(timeout);
-      runningProcesses.delete(runId);
-      const errno = (err as NodeJS.ErrnoException).code;
-      const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
-      const msg =
-        errno === "ENOENT"
-          ? `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${pathValue}).`
-          : `Failed to start command "${command}" in "${opts.cwd}": ${err.message}`;
-      reject(new Error(msg));
-    });
+      child.on("error", (err) => {
+        if (timeout) clearTimeout(timeout);
+        runningProcesses.delete(runId);
+        const errno = (err as NodeJS.ErrnoException).code;
+        const canRetryWithShell =
+          allowShellRetry &&
+          process.platform === "win32" &&
+          !useShell &&
+          !commandHasPathSeparator(command) &&
+          (errno === "ENOENT" || errno === "EINVAL");
+        if (canRetryWithShell) {
+          startProcess(command, args, true, false);
+          return;
+        }
+        const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
+        const msg =
+          errno === "ENOENT"
+            ? `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${pathValue}).`
+            : `Failed to start command "${command}" in "${opts.cwd}": ${err.message}`;
+        reject(new Error(msg));
+      });
 
-    child.on("close", (code, signal) => {
-      if (timeout) clearTimeout(timeout);
-      runningProcesses.delete(runId);
-      void logChain.finally(() => {
-        resolve({
-          exitCode: code,
-          signal,
-          timedOut,
-          stdout,
-          stderr,
+      child.on("close", (code, signal) => {
+        if (timeout) clearTimeout(timeout);
+        runningProcesses.delete(runId);
+        void logChain.finally(() => {
+          resolve({
+            exitCode: code,
+            signal,
+            timedOut,
+            stdout,
+            stderr,
+          });
         });
       });
-    });
+    };
+
+    startProcess(initialCommand, initialArgs, initialShell, true);
   });
 }
