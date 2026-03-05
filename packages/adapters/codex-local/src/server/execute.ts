@@ -67,6 +67,25 @@ function codexHomeDir(): string {
   return path.join(os.homedir(), ".codex");
 }
 
+function hasTurnCompletedEvent(stdout: string): boolean {
+  return /"type"\s*:\s*"turn\.completed"/.test(stdout);
+}
+
+function paperclipInstanceRoot(): string {
+  const home = process.env.PAPERCLIP_HOME?.trim() || path.join(os.homedir(), ".paperclip");
+  const instanceId = process.env.PAPERCLIP_INSTANCE_ID?.trim() || "default";
+  return path.join(home, "instances", instanceId);
+}
+
+function defaultCodexHomeForAgent(agentId: string): string {
+  return path.join(paperclipInstanceRoot(), "codex-home", agentId);
+}
+
+function shouldFallbackSkillCopy(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EPERM" || code === "EACCES" || code === "UNKNOWN" || code === "EINVAL";
+}
+
 async function resolvePaperclipSkillsDir(): Promise<string | null> {
   for (const candidate of PAPERCLIP_SKILLS_CANDIDATES) {
     const isDir = await fs.stat(candidate).then((s) => s.isDirectory()).catch(() => false);
@@ -75,13 +94,30 @@ async function resolvePaperclipSkillsDir(): Promise<string | null> {
   return null;
 }
 
-async function ensureCodexSkillsInjected(onLog: AdapterExecutionContext["onLog"]) {
-  const skillsDir = await resolvePaperclipSkillsDir();
+type EnsureCodexSkillsInjectedOptions = {
+  skillsDir?: string | null;
+  skillsHome?: string;
+  linkSkill?: (source: string, target: string) => Promise<void>;
+  copySkill?: (source: string, target: string) => Promise<void>;
+};
+
+export async function ensureCodexSkillsInjected(
+  onLog: AdapterExecutionContext["onLog"],
+  options: EnsureCodexSkillsInjectedOptions = {},
+) {
+  const skillsDir = options.skillsDir ?? await resolvePaperclipSkillsDir();
   if (!skillsDir) return;
 
-  const skillsHome = path.join(codexHomeDir(), "skills");
+  const skillsHome = options.skillsHome ?? path.join(codexHomeDir(), "skills");
   await fs.mkdir(skillsHome, { recursive: true });
   const entries = await fs.readdir(skillsDir, { withFileTypes: true });
+  const linkSkill =
+    options.linkSkill ??
+    ((source: string, target: string) =>
+      fs.symlink(source, target, process.platform === "win32" ? "junction" : "dir"));
+  const copySkill =
+    options.copySkill ??
+    ((source: string, target: string) => fs.cp(source, target, { recursive: true }));
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const source = path.join(skillsDir, entry.name);
@@ -90,18 +126,71 @@ async function ensureCodexSkillsInjected(onLog: AdapterExecutionContext["onLog"]
     if (existing) continue;
 
     try {
-      await fs.symlink(source, target);
+      await linkSkill(source, target);
       await onLog(
         "stderr",
         `[paperclip] Injected Codex skill "${entry.name}" into ${skillsHome}\n`,
       );
     } catch (err) {
+      if (shouldFallbackSkillCopy(err)) {
+        try {
+          await copySkill(source, target);
+          await onLog(
+            "stderr",
+            `[paperclip] Copied Codex skill "${entry.name}" into ${skillsHome}\n`,
+          );
+          continue;
+        } catch (copyErr) {
+          err = copyErr;
+        }
+      }
       await onLog(
         "stderr",
         `[paperclip] Failed to inject Codex skill "${entry.name}" into ${skillsHome}: ${err instanceof Error ? err.message : String(err)}\n`,
       );
     }
   }
+}
+
+async function copyCodexAuthIfPresent(targetCodexHome: string, onLog: AdapterExecutionContext["onLog"]) {
+  const sourceCodexHome = codexHomeDir();
+  const sameHome = path.resolve(sourceCodexHome) === path.resolve(targetCodexHome);
+  if (sameHome) return;
+
+  const sourceAuthPath = path.join(sourceCodexHome, "auth.json");
+  const targetAuthPath = path.join(targetCodexHome, "auth.json");
+  const sourceExists = await fs.stat(sourceAuthPath).then((s) => s.isFile()).catch(() => false);
+  if (!sourceExists) return;
+
+  const targetExists = await fs.stat(targetAuthPath).then((s) => s.isFile()).catch(() => false);
+  if (targetExists) return;
+
+  try {
+    await fs.copyFile(sourceAuthPath, targetAuthPath);
+    await onLog(
+      "stderr",
+      `[paperclip] Seeded Codex auth into isolated home ${targetCodexHome}\n`,
+    );
+  } catch (err) {
+    await onLog(
+      "stderr",
+      `[paperclip] Failed to seed Codex auth into ${targetCodexHome}: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
+}
+
+async function prepareCodexHome(
+  agentId: string,
+  onLog: AdapterExecutionContext["onLog"],
+  configuredCodexHome?: string | null,
+): Promise<string> {
+  const targetCodexHome = configuredCodexHome?.trim() || defaultCodexHomeForAgent(agentId);
+  await fs.mkdir(targetCodexHome, { recursive: true });
+  await copyCodexAuthIfPresent(targetCodexHome, onLog);
+  await ensureCodexSkillsInjected(onLog, {
+    skillsHome: path.join(targetCodexHome, "skills"),
+  });
+  return targetCodexHome;
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
@@ -139,12 +228,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
   const cwd = effectiveWorkspaceCwd || configuredCwd || process.cwd();
   await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
-  await ensureCodexSkillsInjected(onLog);
   const envConfig = parseObject(config.env);
+  const configuredCodexHome =
+    typeof envConfig.CODEX_HOME === "string" && envConfig.CODEX_HOME.trim().length > 0
+      ? envConfig.CODEX_HOME.trim()
+      : null;
+  const preparedCodexHome = await prepareCodexHome(agent.id, onLog, configuredCodexHome);
   const hasExplicitApiKey =
     typeof envConfig.PAPERCLIP_API_KEY === "string" && envConfig.PAPERCLIP_API_KEY.trim().length > 0;
   const env: Record<string, string> = { ...buildPaperclipEnv(agent) };
   env.PAPERCLIP_RUN_ID = runId;
+  env.CODEX_HOME = preparedCodexHome;
+  env.AGENT_HOME = cwd;
   const wakeTaskId =
     (typeof context.taskId === "string" && context.taskId.trim().length > 0 && context.taskId.trim()) ||
     (typeof context.issueId === "string" && context.issueId.trim().length > 0 && context.issueId.trim()) ||
@@ -363,17 +458,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : null;
     const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
     const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
+    const recoveredSuccess =
+      (attempt.proc.exitCode ?? 0) !== 0 &&
+      parsedError.length === 0 &&
+      hasTurnCompletedEvent(attempt.proc.stdout);
+    const effectiveExitCode = recoveredSuccess ? 0 : attempt.proc.exitCode;
+    const effectiveSignal = recoveredSuccess ? null : attempt.proc.signal;
     const fallbackErrorMessage =
       parsedError ||
       stderrLine ||
       `Codex exited with code ${attempt.proc.exitCode ?? -1}`;
 
     return {
-      exitCode: attempt.proc.exitCode,
-      signal: attempt.proc.signal,
+      exitCode: effectiveExitCode,
+      signal: effectiveSignal,
       timedOut: false,
       errorMessage:
-        (attempt.proc.exitCode ?? 0) === 0
+        (effectiveExitCode ?? 0) === 0
           ? null
           : fallbackErrorMessage,
       usage: attempt.parsed.usage,

@@ -37,6 +37,6 @@ Operational fields:
 
 Notes:
 - Prompts are piped via stdin (Codex receives "-" prompt argument).
-- Paperclip auto-injects local skills into Codex personal skills dir ("$CODEX_HOME/skills" or "~/.codex/skills") when missing, so Codex can discover "$paperclip" and related skills.
+- Paperclip uses an isolated per-agent "$CODEX_HOME" under the Paperclip instance directory, seeds auth when available, and injects local skills there so personal MCP config does not leak into agent runs.
 - Some model/tool combinations reject certain effort levels (for example minimal with web search enabled).
 `;
